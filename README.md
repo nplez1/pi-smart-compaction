@@ -98,8 +98,12 @@ Resolved from the most authoritative source first:
 2. a matching `idleThresholdByModel` entry;
 3. the model's declared `promptCache.short` (what Anthropic models carry);
 4. a **built-in model policy** — GitHub Copilot's `gpt-*` models: **30 minutes**;
-5. a **built-in provider policy** — DeepSeek: **24 hours**; direct OpenAI: **30 minutes**;
+5. a **built-in provider policy** — DeepSeek: **24 hours**; DeepInfra: **2 hours**;
+   direct OpenAI: **30 minutes**;
 6. the 5-minute fallback that matches pi's own cache-stats assumption.
+
+Step 5 keys on the provider that actually served the last turn, not on
+`ctx.model.provider` — see [Routing virtual models](#routing-virtual-models).
 
 ## Long-lived caches: DeepSeek waits a day
 
@@ -122,6 +126,49 @@ that threshold passes. This includes `gpt-*` models served through the
 OpenAI. Use `idleThresholdByModel` to tune it for one model
 (`{"deepseek/deepseek-v4-pro": 43200000}` for 12h) or to teach the extension about
 another provider.
+
+## DeepInfra's cache is short, and it shrinks with the context
+
+DeepInfra resells the same `DeepSeek-V4.1-Flash-1017` checkpoint with a
+*best-effort, memory-resident* cache rather than DeepSeek's on-disk one, and two
+separate measurements distinguish them.
+
+**Lifetime.** Across this machine's DeepInfra traffic the resume distribution is
+bimodal — the cache is either almost entirely there or entirely gone. Every
+resume under ~1.5h was a near-total hit (miss share under 1%); from ~2h20m on,
+`cacheRead` was `0` and the whole prompt was re-billed. `PROVIDER_TTL_MS.deepinfra`
+is therefore **2 hours**. The 5-minute fallback that used to apply here compacted
+DeepInfra sessions roughly 24x too eagerly, paying for a summary to replace a
+cache read that was still warm.
+
+**Size.** Holding the gap under 60 seconds — so elapsed time cannot explain it —
+DeepInfra's miss rate is indistinguishable from DeepSeek's up to ~65K tokens and
+then diverges, while DeepSeek's *improves* as the prompt grows:
+
+| prompt size | DeepSeek | DeepInfra |
+| --- | --- | --- |
+| 0–65K | 1 per 29 | 1 per 29 |
+| 65K–131K | 1 per 115 | 1 per 97 |
+| 131K–262K | 1 per 386 | 1 per 172 |
+| 262K–524K | 1 per 840 | 1 per 316 |
+| 524K–1M | 1 per 1675 | 1 per 85 |
+
+A long prompt is mostly one fixed prefix being replayed, and DeepSeek's disk
+cache holds that far better than a cache that has to stay resident in GPU
+memory. The consequence for this gate is that a large DeepInfra context costs
+more per turn than its cache-read rate suggests, so a resumed burst repays a
+summary sooner. That is the router's arithmetic, not this gate's — the floor
+stays a size policy, and the provider is priced where the request is routed.
+
+## Routing virtual models
+
+`deepseek/deepseek-flash-auto` is a virtual model: `ctx.model.provider` is
+`deepseek`, while any given request may have been served by DeepInfra. Because
+the two providers' cache lifetimes differ by 12x, keying the idle policy on the
+model alone would apply DeepSeek's 24h to a DeepInfra context and never compact
+it. The gate reads the provider off the last assistant turn on the branch (and
+tracks it live from `message_end`), falling back to `ctx.model.provider` only
+when the branch carries no such turn.
 
 ## Configuration
 

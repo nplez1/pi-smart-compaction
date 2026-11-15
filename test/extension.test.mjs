@@ -85,6 +85,17 @@ function oldAssistantBranch(ageMs) {
 	];
 }
 
+/** A branch whose last assistant turn records which provider served it. */
+function servedBy(ageMs, provider) {
+	return [
+		{
+			type: "message",
+			timestamp: new Date(Date.now() - ageMs).toISOString(),
+			message: { role: "assistant", provider },
+		},
+	];
+}
+
 test("registers its command and entry renderer", () => {
 	const pi = makeFakePi();
 	smartCompaction(pi);
@@ -170,8 +181,7 @@ test("the model's cache TTL is the default idle threshold, config overrides it",
 	assert.equal(state.compactCalls, 0);
 });
 
-test("DeepSeek's long-lived cache keeps a 10-minute resume from compacting", async () => {
-	const pi = makeFakePi();
+test("DeepSeek's long-lived cache keeps a 10-minute resume from compacting", async () => {	const pi = makeFakePi();
 	smartCompaction(pi);
 	// DeepSeek declares no promptCache; its disk cache lives for hours-to-days.
 	const { ctx, state } = makeCtx({
@@ -186,6 +196,41 @@ test("DeepSeek's long-lived cache keeps a 10-minute resume from compacting", asy
 	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
 	assert.equal(state.compactCalls, 0, "a 11-minute gap is still a warm DeepSeek cache");
 	assert.match(state.status, /idle≥24\.0h/);
+});
+
+test("a routed session uses the provider that actually served the last turn", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	// The router's virtual model reports "deepseek", but the last turn ran on
+	// DeepInfra, whose cache is measured to be gone by ~2h20m. Reading the
+	// provider off the model alone would apply DeepSeek's 24h and never compact.
+	const { ctx, state } = makeCtx({
+		tokens: 200_000,
+		provider: "deepseek",
+		id: "deepseek-flash-auto",
+		promptCache: null,
+	});
+	ctx.sessionManager.getBranch = () => servedBy(2.5 * 3600_000, "deepinfra");
+	await fire(pi, "session_start", ctx);
+	assert.match(state.status, /idle≥2\.0h/);
+
+	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.equal(state.compactCalls, 1, "a 2.5h idle DeepInfra context is cold");
+});
+
+test("the same routed session stays warm when the last turn ran on DeepSeek", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({
+		tokens: 200_000,
+		provider: "deepseek",
+		id: "deepseek-flash-auto",
+		promptCache: null,
+	});
+	ctx.sessionManager.getBranch = () => servedBy(2.5 * 3600_000, "deepseek");
+	await fire(pi, "session_start", ctx);
+	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.equal(state.compactCalls, 0, "DeepSeek's disk cache survives hours");
 });
 
 test("GitHub Copilot's OpenAI cache keeps a 29-minute resume from compacting", async () => {

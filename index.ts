@@ -59,6 +59,13 @@ interface CompactionNotice {
 
 /** Timestamp (ms) of the last model request on the branch, for idle measurement. */
 let lastActivityAt: number | null = null;
+/**
+ * Provider that served the most recent assistant turn. The idle policy keys on
+ * this rather than `ctx.model.provider`, because a routing virtual model
+ * (`deepseek/deepseek-flash-auto`) reports its own provider while forwarding to
+ * DeepSeek or DeepInfra — whose cache lifetimes differ by 12x.
+ */
+let lastServingProvider: string | undefined;
 /** Guards against re-entering compaction from a second input event. */
 let compacting = false;
 
@@ -71,16 +78,32 @@ function entryMs(entry: SessionEntry): number {
  * Reconstruct the last-request time when a session is resumed in a fresh
  * process, so an already-idle session is recognised on the very first input.
  */
-function bootstrapLastActivity(ctx: ExtensionContext): void {
+/**
+ * Reconstruct the last-request time and the provider that served it when a
+ * session is resumed in a fresh process, so an already-idle session is
+ * recognised on the very first input and priced against the right cache
+ * lifetime.
+ */
+function bootstrapBranch(ctx: ExtensionContext): void {
 	let latest = 0;
+	let providerAt = 0;
+	let provider: string | undefined;
 	for (const entry of ctx.sessionManager.getBranch()) {
 		if (entry.type === "message") {
-			if (entry.message.role === "assistant") latest = Math.max(latest, entryMs(entry));
+			if (entry.message.role === "assistant") {
+				const at = entryMs(entry);
+				latest = Math.max(latest, at);
+				if (at >= providerAt) {
+					providerAt = at;
+					provider = entry.message.provider ?? provider;
+				}
+			}
 		} else if (entry.type === "usage") {
 			latest = Math.max(latest, entryMs(entry));
 		}
 	}
 	lastActivityAt = latest > 0 ? latest : null;
+	lastServingProvider = provider;
 }
 
 function setStatus(ctx: ExtensionContext, config: SmartCompactionConfig, text: string | undefined): void {
@@ -94,6 +117,7 @@ function idleThreshold(ctx: ExtensionContext, config: SmartCompactionConfig): Tt
 	return resolveCacheTtl(ctx.model, {
 		configuredMs: config.idleThresholdMs,
 		byModel: config.idleThresholdByModel,
+		servingProvider: lastServingProvider,
 	});
 }
 
@@ -103,7 +127,7 @@ function ttlSourceLabel(ttl: TtlResolution, ctx: ExtensionContext): string {
 		"model-override": "idleThresholdByModel",
 		"model-declared": "model promptCache",
 		"model-policy": "built-in model cache policy",
-		"provider-policy": `${ctx.model?.provider ?? "provider"} cache policy`,
+		"provider-policy": `${lastServingProvider ?? ctx.model?.provider ?? "provider"} cache policy`,
 		default: "default (no declared cache lifetime)",
 	};
 	return labels[ttl.source];
@@ -209,7 +233,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		bootstrapLastActivity(ctx);
+		bootstrapBranch(ctx);
 		const config = loadConfig();
 		setStatus(ctx, config, config.enabled ? armedStatus(ctx, config) : "off");
 	});
@@ -222,6 +246,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", (event) => {
 		if (event.message.role === "assistant") {
 			lastActivityAt = Date.now();
+			lastServingProvider = event.message.provider ?? lastServingProvider;
 		}
 	});
 
@@ -283,5 +308,6 @@ export default function (pi: ExtensionAPI) {
 	// Clear the footer status on reload/quit so a stale line does not survive the runtime swap.
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (ctx.mode === "tui") ctx.ui.setStatus(STATUS_KEY, undefined);
+		lastServingProvider = undefined;
 	});
 }

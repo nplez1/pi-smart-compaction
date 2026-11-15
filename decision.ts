@@ -34,11 +34,27 @@ export const DEFAULT_TTL_MS = 5 * 60 * 1000;
  * full-price summary *and* throws the cached prefix away, because the summary
  * starts a fresh prefix. 24h is a deliberately conservative reading of "hours
  * to days": it still compacts genuinely cold sessions, but never a same-day
- * one. OpenAI's prompt cache lifetime is 30 minutes. Per-model overrides are
+ * one.
+ *
+ * DeepInfra resells the same checkpoint with a best-effort, memory-resident
+ * cache, and its lifetime is measured in hours rather than days. Across this
+ * machine's DeepInfra traffic the distribution is bimodal: every resume under
+ * ~1.5h was a near-total cache hit (miss share under 1%), and from ~2h20m on
+ * the cache was gone (cacheRead 0, the whole prompt re-billed). 2h sits on that
+ * boundary. It is far above the 5-minute fallback that used to apply here —
+ * which compacted DeepInfra sessions ~24x too eagerly, paying for a summary to
+ * replace a cache read that was still warm.
+ *
+ * The two policies differ by an order of magnitude, so the provider has to be
+ * the one that actually served the last request: see `servingProvider` on
+ * `TtlOptions`.
+ *
+ * OpenAI's prompt cache lifetime is 30 minutes. Per-model overrides are
  * available via `idleThresholdByModel`.
  */
 export const PROVIDER_TTL_MS: Readonly<Record<string, number>> = {
 	deepseek: 24 * 60 * 60 * 1000,
+	deepinfra: 2 * 60 * 60 * 1000,
 	openai: 30 * 60 * 1000,
 };
 
@@ -172,6 +188,16 @@ export interface TtlOptions {
 	configuredMs?: number;
 	/** Per-model overrides (`idleThresholdByModel`), keyed by pattern. */
 	byModel?: Readonly<Record<string, number>>;
+	/**
+	 * The provider that actually served the last request, when it differs from
+	 * `model.provider`. A routing virtual model reports its own provider while
+	 * forwarding to a physical one — `deepseek/deepseek-flash-auto` runs on
+	 * DeepSeek (24h cache) or DeepInfra (2h) per request — and those policies
+	 * differ by an order of magnitude, so the physical provider is what the
+	 * policy has to key on. Without it, every routed session would inherit
+	 * DeepSeek's 24h and never compact a DeepInfra context that has gone cold.
+	 */
+	servingProvider?: string | undefined;
 }
 
 function positiveMs(value: unknown): number | undefined {
@@ -225,11 +251,14 @@ function matchModelTtl(
  * 2. a matching `idleThresholdByModel` override;
  * 3. the model's declared `promptCache.short` (seconds);
  * 4. a built-in model policy (`MODEL_TTL_MS`, e.g. GitHub Copilot's `gpt-*` models: 30m);
- * 5. a built-in provider policy (`PROVIDER_TTL_MS`, e.g. DeepSeek 24h or OpenAI 30m);
+ * 5. a built-in provider policy (`PROVIDER_TTL_MS`, e.g. DeepSeek 24h, DeepInfra
+ *    2h, or OpenAI 30m);
  * 6. the 5-minute default that matches pi's own cache-stats assumption.
  *
  * The provider policy sits below the model declaration because a catalog that
- * states its cache lifetime is more current than this table.
+ * states its cache lifetime is more current than this table. Step 5 keys on
+ * `servingProvider` when the caller knows it, so a routing virtual model cannot
+ * mask the provider that actually holds the cache.
  */
 export function resolveCacheTtl(model: CacheModelLike | undefined, options: TtlOptions = {}): TtlResolution {
 	const configured = positiveMs(options.configuredMs);
@@ -244,7 +273,7 @@ export function resolveCacheTtl(model: CacheModelLike | undefined, options: TtlO
 	const modelPolicy = matchModelTtl(model, MODEL_TTL_MS);
 	if (modelPolicy !== undefined) return { ms: modelPolicy, source: "model-policy" };
 
-	const provider = model?.provider?.trim().toLowerCase();
+	const provider = (options.servingProvider ?? model?.provider)?.trim().toLowerCase();
 	const policy = provider ? positiveMs(PROVIDER_TTL_MS[provider]) : undefined;
 	if (policy !== undefined) return { ms: policy, source: "provider-policy" };
 

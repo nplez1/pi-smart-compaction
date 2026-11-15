@@ -114,6 +114,32 @@ test("resolveCacheTtl: OpenAI waits 30 minutes by default", () => {
 	assert.deepEqual(resolveCacheTtl(model), { ms: 30 * 60_000, source: "provider-policy" });
 });
 
+test("resolveCacheTtl: DeepInfra waits two hours by default", () => {
+	// Measured: every DeepInfra resume under ~1.5h was a near-total cache hit and
+	// from ~2h20m the cache was gone. The 5-minute fallback that used to apply
+	// here compacted ~24x too eagerly.
+	const model = { provider: "deepinfra", id: "deepseek-ai/DeepSeek-V4.1-Flash-1017" };
+	assert.equal(PROVIDER_TTL_MS.deepinfra, 2 * 3600_000);
+	assert.deepEqual(resolveCacheTtl(model), { ms: 2 * 3600_000, source: "provider-policy" });
+});
+
+test("resolveCacheTtl: the serving provider beats the model's own provider", () => {
+	// The router's virtual model reports provider "deepseek" while forwarding to
+	// DeepInfra, whose cache lives 2h rather than 24h. Keying on the model alone
+	// would never compact a DeepInfra context that has actually gone cold.
+	const routed = { provider: "deepseek", id: "deepseek-flash-auto" };
+	assert.deepEqual(resolveCacheTtl(routed), { ms: 24 * 3600_000, source: "provider-policy" });
+	assert.deepEqual(resolveCacheTtl(routed, { servingProvider: "deepinfra" }), {
+		ms: 2 * 3600_000,
+		source: "provider-policy",
+	});
+	// A config override still outranks it.
+	assert.deepEqual(resolveCacheTtl(routed, { servingProvider: "deepinfra", configuredMs: 60_000 }), {
+		ms: 60_000,
+		source: "configured",
+	});
+});
+
 test("resolveCacheTtl: GitHub Copilot OpenAI models use 30 minutes", () => {
 	assert.equal(MODEL_TTL_MS["github-copilot/gpt-*"], 30 * 60_000);
 	assert.deepEqual(resolveCacheTtl({ provider: "github-copilot", id: "gpt-5.4" }), {
