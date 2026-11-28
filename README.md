@@ -105,6 +105,10 @@ Resolved from the most authoritative source first:
 Step 5 keys on the provider that actually served the last turn, not on
 `ctx.model.provider` — see [Routing virtual models](#routing-virtual-models).
 
+When the model is a routing selection *and* the serving side is unknown, steps 3-6
+are capped at **2 hours**, the shortest lifetime among the sides it can forward to.
+A known side keeps its own policy, and steps 1-2 are never capped.
+
 ## Long-lived caches: DeepSeek waits a day
 
 DeepSeek enables [Context Caching on Disk](https://api-docs.deepseek.com/guides/kv_cache/)
@@ -169,6 +173,20 @@ model alone would apply DeepSeek's 24h to a DeepInfra context and never compact
 it. The gate reads the provider off the last assistant turn on the branch (and
 tracks it live from `message_end`), falling back to `ctx.model.provider` only
 when the branch carries no such turn.
+
+That fallback is the one place a router can still mislead: before the first turn,
+or on a resume whose branch carries no assistant message, `ctx.model.provider`
+names DeepSeek and nothing more. So for a routing selection whose serving side is
+unknown, the threshold is capped at the **shortest side** — 2 hours for
+`deepseek-flash-auto` — rather than the 24h its provider would claim. A side the
+gate does know keeps its real policy: routing is sticky per turn, so the side that
+just answered is the best prediction, and capping it would compact a
+DeepSeek-served session whose cache is provably warm for another 22 hours.
+
+`cache-keepalive` in this config caps the same model at the same 2 hours
+(`ROUTED_TTL_CAP_SECONDS` there, `ROUTED_TTL_CAP_MS` here): a refresh it schedules
+has to work whichever side answers next, so it can promise only the shortest side.
+The two must not drift.
 
 ## Configuration
 

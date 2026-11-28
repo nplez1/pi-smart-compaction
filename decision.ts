@@ -59,6 +59,29 @@ export const PROVIDER_TTL_MS: Readonly<Record<string, number>> = {
 };
 
 /**
+ * Upper bound on the idle threshold for a routing virtual model whose serving
+ * side is unknown: the shortest cache lifetime among the sides it can forward
+ * to (`deepseek-flash-auto` runs on DeepSeek at 24h or DeepInfra at 2h, so 2h).
+ *
+ * A virtual model's own provider describes nothing that holds the cache, so
+ * before the first assistant turn — and on a resume whose branch carries none —
+ * the router would otherwise inherit DeepSeek's 24h and treat a DeepInfra
+ * context as warm for a day. The shortest side is what the threshold can stand
+ * behind instead.
+ *
+ * Once `servingProvider` names a side, that side's real policy wins (see
+ * `resolveCacheTtl`): routing is sticky per turn, so the side that just answered
+ * is the best available prediction, and it measures 24h on DeepSeek and 2h on
+ * DeepInfra.
+ *
+ * `dot-pi/agent/extensions/cache-keepalive.ts` caps the same model at the same
+ * 2h (`ROUTED_TTL_CAP_SECONDS`), because a refresh it schedules has to work
+ * whichever side answers next. The two extensions answer the same question
+ * about the same model, so the numbers must not drift — this is the shared floor.
+ */
+export const ROUTED_TTL_CAP_MS = 2 * 60 * 60 * 1000;
+
+/**
  * Built-in model policies for providers that multiplex models from different
  * vendors. GitHub Copilot exposes OpenAI models as `github-copilot/gpt-*`, but
  * also exposes Claude, Gemini, Grok, and other model families, so the provider
@@ -166,7 +189,18 @@ export interface PromptCacheLike {
 export interface CacheModelLike {
 	id?: string;
 	provider?: string;
+	/** Pi's api for the model; `pi-virtual` marks a routing selection. */
+	api?: string;
 	promptCache?: PromptCacheLike;
+}
+
+/**
+ * Whether this model is a routing selection rather than the model that serves
+ * the request. A virtual model forwards each turn to a physical side, so its
+ * own provider, lifetime, and price describe nothing that holds the cache.
+ */
+export function isRoutingSelection(model: CacheModelLike | undefined): boolean {
+	return model?.api === "pi-virtual";
 }
 
 /** Where the idle threshold came from, for the status line and `/smart-compaction`. */
@@ -176,6 +210,7 @@ export type TtlSource =
 	| "model-declared"
 	| "model-policy"
 	| "provider-policy"
+	| "routed-cap"
 	| "default";
 
 export interface TtlResolution {
@@ -255,6 +290,12 @@ function matchModelTtl(
  *    2h, or OpenAI 30m);
  * 6. the 5-minute default that matches pi's own cache-stats assumption.
  *
+ * Steps 3-6 are then capped at `ROUTED_TTL_CAP_MS` when the model is a routing
+ * selection *and* the caller cannot say which side served the last turn. A
+ * caller that knows the side gets that side's real policy instead: it is the
+ * more accurate answer, and capping it would compact a session whose cache is
+ * provably still warm. Steps 1-2 are a caller's explicit answer, never capped.
+ *
  * The provider policy sits below the model declaration because a catalog that
  * states its cache lifetime is more current than this table. Step 5 keys on
  * `servingProvider` when the caller knows it, so a routing virtual model cannot
@@ -267,6 +308,21 @@ export function resolveCacheTtl(model: CacheModelLike | undefined, options: TtlO
 	const override = matchModelTtl(model, options.byModel);
 	if (override !== undefined) return { ms: override, source: "model-override" };
 
+	const resolved = resolveByDeclaration(model, options);
+	if (isRoutingSelection(model) && !knowsServingSide(options) && resolved.ms > ROUTED_TTL_CAP_MS) {
+		return { ms: ROUTED_TTL_CAP_MS, source: "routed-cap" };
+	}
+	return resolved;
+}
+
+/** Whether `servingProvider` names a side this module has a cache lifetime for. */
+function knowsServingSide(options: TtlOptions): boolean {
+	const provider = options.servingProvider?.trim().toLowerCase();
+	return provider !== undefined && positiveMs(PROVIDER_TTL_MS[provider]) !== undefined;
+}
+
+/** Steps 3-6 of `resolveCacheTtl`: what the catalog and the built-in tables say. */
+function resolveByDeclaration(model: CacheModelLike | undefined, options: TtlOptions): TtlResolution {
 	const declaredSeconds = positiveMs(model?.promptCache?.short);
 	if (declaredSeconds !== undefined) return { ms: declaredSeconds * 1000, source: "model-declared" };
 

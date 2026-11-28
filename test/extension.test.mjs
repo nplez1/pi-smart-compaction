@@ -233,6 +233,32 @@ test("the same routed session stays warm when the last turn ran on DeepSeek", as
 	assert.equal(state.compactCalls, 0, "DeepSeek's disk cache survives hours");
 });
 
+test("a routed session with no serving turn falls back to the shortest side", async () => {
+	// A resumed routed session whose branch carries no assistant turn: the router's
+	// own provider is all the gate has, and it names DeepSeek's 24h while any request
+	// may actually land on DeepInfra. The shortest side, 2h, is what the threshold can
+	// stand behind.
+	const cold = makeFakePi();
+	smartCompaction(cold);
+	const a = makeCtx({ tokens: 200_000, provider: "deepseek", id: "deepseek-flash-auto", promptCache: null });
+	a.ctx.model.api = "pi-virtual";
+	a.ctx.sessionManager.getBranch = () => servedBy(3 * 3600_000, undefined);
+	await fire(cold, "session_start", a.ctx);
+	assert.match(a.state.status, /idle\u22652\.0h/);
+	await fireInput(cold, { text: "carry on", source: "interactive" }, a.ctx);
+	assert.equal(a.state.compactCalls, 1, "3h idle on an unknown side is past the shortest side");
+
+	// 90 minutes in, the same session is still inside it.
+	const warm = makeFakePi();
+	smartCompaction(warm);
+	const b = makeCtx({ tokens: 200_000, provider: "deepseek", id: "deepseek-flash-auto", promptCache: null });
+	b.ctx.model.api = "pi-virtual";
+	b.ctx.sessionManager.getBranch = () => servedBy(1.5 * 3600_000, undefined);
+	await fire(warm, "session_start", b.ctx);
+	await fireInput(warm, { text: "carry on", source: "interactive" }, b.ctx);
+	assert.equal(b.state.compactCalls, 0, "1.5h is inside the shortest side");
+});
+
 test("GitHub Copilot's OpenAI cache keeps a 29-minute resume from compacting", async () => {
 	const pi = makeFakePi();
 	smartCompaction(pi);

@@ -5,6 +5,7 @@ import {
 	DEFAULT_TTL_MS,
 	MODEL_TTL_MS,
 	PROVIDER_TTL_MS,
+	ROUTED_TTL_CAP_MS,
 	evaluateGate,
 	formatIdle,
 	formatTokens,
@@ -127,8 +128,7 @@ test("resolveCacheTtl: the serving provider beats the model's own provider", () 
 	// The router's virtual model reports provider "deepseek" while forwarding to
 	// DeepInfra, whose cache lives 2h rather than 24h. Keying on the model alone
 	// would never compact a DeepInfra context that has actually gone cold.
-	const routed = { provider: "deepseek", id: "deepseek-flash-auto" };
-	assert.deepEqual(resolveCacheTtl(routed), { ms: 24 * 3600_000, source: "provider-policy" });
+	const routed = { provider: "deepseek", id: "deepseek-flash-auto", api: "pi-virtual" };
 	assert.deepEqual(resolveCacheTtl(routed, { servingProvider: "deepinfra" }), {
 		ms: 2 * 3600_000,
 		source: "provider-policy",
@@ -137,6 +137,44 @@ test("resolveCacheTtl: the serving provider beats the model's own provider", () 
 	assert.deepEqual(resolveCacheTtl(routed, { servingProvider: "deepinfra", configuredMs: 60_000 }), {
 		ms: 60_000,
 		source: "configured",
+	});
+});
+
+test("resolveCacheTtl: a routed model with a known side keeps that side's lifetime", () => {
+	// Routing is sticky per turn, so the side that just answered is the best
+	// prediction. Capping it at the shortest side would compact a DeepSeek-served
+	// session whose cache is provably warm for another 22h — the over-eager
+	// compaction this module was written to stop.
+	const routed = { provider: "deepseek", id: "deepseek-flash-auto", api: "pi-virtual" };
+	assert.deepEqual(resolveCacheTtl(routed, { servingProvider: "deepseek" }), {
+		ms: 24 * 3600_000,
+		source: "provider-policy",
+	});
+});
+
+test("resolveCacheTtl: a routed model whose side is unknown falls back to the shortest side", () => {
+	// Before the first assistant turn, or on a resume whose branch carries none,
+	// `model.provider` describes nothing that holds the cache: the router would
+	// inherit DeepSeek's 24h and treat a DeepInfra context as warm for a day.
+	const routed = { provider: "deepseek", id: "deepseek-flash-auto", api: "pi-virtual" };
+	assert.equal(ROUTED_TTL_CAP_MS, 2 * 3600_000);
+	assert.deepEqual(resolveCacheTtl(routed), { ms: ROUTED_TTL_CAP_MS, source: "routed-cap" });
+	// A side this module cannot classify is the same as any unknown provider: the
+	// cautious 5-minute default, not the routed cap. The cap only ever lowers a
+	// lifetime the model's own provider claimed, it never raises one.
+	assert.deepEqual(resolveCacheTtl(routed, { servingProvider: "openrouter" }), {
+		ms: DEFAULT_TTL_MS,
+		source: "default",
+	});
+	// An explicit override outranks the cap in both directions.
+	assert.deepEqual(resolveCacheTtl(routed, { byModel: { "deepseek/*": 12 * 3600_000 } }), {
+		ms: 12 * 3600_000,
+		source: "model-override",
+	});
+	// The cap is for routed models only: a physical DeepSeek model waits 24h.
+	assert.deepEqual(resolveCacheTtl({ provider: "deepseek", id: "deepseek-flash" }), {
+		ms: 24 * 3600_000,
+		source: "provider-policy",
 	});
 });
 

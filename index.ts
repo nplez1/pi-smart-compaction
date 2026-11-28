@@ -128,6 +128,7 @@ function ttlSourceLabel(ttl: TtlResolution, ctx: ExtensionContext): string {
 		"model-declared": "model promptCache",
 		"model-policy": "built-in model cache policy",
 		"provider-policy": `${lastServingProvider ?? ctx.model?.provider ?? "provider"} cache policy`,
+		"routed-cap": "routed model, serving side unknown (shortest side)",
 		default: "default (no declared cache lifetime)",
 	};
 	return labels[ttl.source];
