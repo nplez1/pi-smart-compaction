@@ -68,6 +68,18 @@ let lastActivityAt: number | null = null;
 let lastServingProvider: string | undefined;
 /** Guards against re-entering compaction from a second input event. */
 let compacting = false;
+/**
+ * Modes whose process exits as soon as the prompt it was given is handled.
+ *
+ * The gate below only fires on a prompt, and compaction makes pi drop that very
+ * prompt, so the extension re-submits it once compaction is done (see the `input`
+ * handler). A one-shot run cannot take that hand-back: it shuts down the moment
+ * its own prompt resolves, which is before the re-submitted prompt reaches a run.
+ * Skipping them costs nothing anyway — the plugin exists for the burst of turns
+ * after a resume, and a `-p`/`--mode json` run makes exactly one, which is the
+ * case a summary is not worth (see README).
+ */
+const ONE_SHOT_MODES = new Set<ExtensionContext["mode"]>(["print", "json"]);
 
 function entryMs(entry: SessionEntry): number {
 	const parsed = Date.parse(entry.timestamp);
@@ -263,7 +275,7 @@ export default function (pi: ExtensionAPI) {
 		// Fusion chooses a physical model only after input. Compacting here would
 		// discard context before its actual limit is known; explicit force stays
 		// available when the user really wants compaction.
-		if (!config.enabled || isFusionStandard(ctx) || event.source === "extension" || event.streamingBehavior !== undefined || !ctx.isIdle() || compacting) {
+		if (!config.enabled || ONE_SHOT_MODES.has(ctx.mode) || isFusionStandard(ctx) || event.source === "extension" || event.streamingBehavior !== undefined || !ctx.isIdle() || compacting) {
 			return { action: "continue" };
 		}
 		const ttlMs = idleThreshold(ctx, config).ms;
@@ -279,7 +291,18 @@ export default function (pi: ExtensionAPI) {
 			return { action: "continue" };
 		}
 		await compactNow(pi, ctx, config, idleMs ?? 0);
-		return { action: "continue" };
+		// pi has already dropped this prompt, so hand it back instead of letting it
+		// submit a request its abort counter discarded. `prompt()` snapshots that
+		// counter before it runs the `input` handlers and gives up on the prompt if
+		// the counter moved meanwhile — and `ctx.compact()` moves it, because
+		// `Session.compact()` aborts the session on its way in. Reporting `handled`
+		// keeps the delivery single and deterministic whatever compaction did.
+		// `expandPromptTemplates` repeats the expansion the typed path would have
+		// done; extension commands were already checked before this handler ran.
+		const images = event.images ?? [];
+		const content = images.length > 0 ? [{ type: "text" as const, text: event.text }, ...images] : event.text;
+		pi.sendUserMessage(content, { expandPromptTemplates: true });
+		return { action: "handled" };
 	});
 
 	pi.registerCommand("smart-compaction", {

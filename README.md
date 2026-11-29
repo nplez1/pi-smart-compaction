@@ -62,8 +62,19 @@ On every user input, while the session is idle, the extension compacts first if
 Compaction itself is pi's own default path — the extension does not override the
 summarizer, keep-window, or summary format. The automatic input gate skips
 `copilot-fusion/standard`: Fusion has not selected a physical model when this
-gate runs, so compacting there could discard context unnecessarily. Explicit
+gate runs, so compacting there could discard context unnecessarily, and it skips
+one-shot runs (`-p`, `--mode json`): they exit as soon as the prompt they were
+given is handled, and a resume followed by a single turn is the case a summary
+is not worth anyway (see [the analysis](docs/analysis.md)). Explicit
 `/smart-compaction force` and `/compact` remain available.
+
+The prompt that triggered compaction is handed back to pi once compaction (or its
+failure) settles, and the extension reports the input as handled. pi drops that
+prompt on its own: `prompt()` snapshots the session's abort counter before it runs
+the `input` handlers, and `ctx.compact()` aborts the session on its way in, so the
+counter has moved by the time this handler returns and pi treats the prompt as
+aborted. Without the hand-back a resumed session compacts and then sits idle,
+waiting for the message the user already typed.
 
 A transcript notice is written when it runs:
 

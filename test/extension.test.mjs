@@ -8,6 +8,7 @@ function makeFakePi() {
 	const commands = new Map();
 	const renderers = new Map();
 	const entries = [];
+	const sent = [];
 	return {
 		on(event, handler) {
 			if (!handlers.has(event)) handlers.set(event, []);
@@ -23,10 +24,14 @@ function makeFakePi() {
 		appendEntry(type, data) {
 			entries.push({ type, data });
 		},
+		sendUserMessage(content, options) {
+			sent.push({ content, options });
+		},
 		handlers,
 		commands,
 		renderers,
 		entries,
+		sent,
 	};
 }
 
@@ -37,6 +42,7 @@ function makeCtx({
 	promptCache = { short: 300 },
 	provider = "anthropic",
 	id = "claude-sonnet-5",
+	compactError = undefined,
 } = {}) {
 	const state = { compactCalls: 0, status: undefined, notifications: [] };
 	const ctx = {
@@ -56,7 +62,8 @@ function makeCtx({
 		},
 		compact(options) {
 			state.compactCalls += 1;
-			options.onComplete?.({ tokensBefore: tokens, estimatedTokensAfter: 20_000 });
+			if (compactError) options.onError?.(compactError);
+			else options.onComplete?.({ tokensBefore: tokens, estimatedTokensAfter: 20_000 });
 		},
 	};
 	return { ctx, state };
@@ -113,12 +120,55 @@ test("compacts a large context on resume after the cache expired", async () => {
 	await fire(pi, "session_start", ctx);
 
 	const result = await fireInput(pi, { text: "fix the PR comment", source: "interactive" }, ctx);
-	assert.deepEqual(result, { action: "continue" });
 	assert.equal(state.compactCalls, 1, "expected compaction to be triggered");
 	assert.equal(pi.entries.length, 1);
 	assert.equal(pi.entries[0].type, "smart-compaction");
 	assert.equal(pi.entries[0].data.tokensBefore, 200_000);
 	assert.match(state.status, /compacted 200k→20k/);
+	// pi drops the prompt that triggered compaction, so the handler consumes it and
+	// sends it itself — once, with the expansions the typed path would have done.
+	assert.deepEqual(result, { action: "handled" });
+	assert.equal(pi.sent.length, 1);
+	assert.equal(pi.sent[0].content, "fix the PR comment");
+	assert.deepEqual(pi.sent[0].options, { expandPromptTemplates: true });
+});
+
+test("leaves one-shot runs alone: pi quits as soon as it has handled their prompt", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	for (const mode of ["print", "json"]) {
+		const { ctx, state } = makeCtx({ tokens: 200_000 });
+		ctx.mode = mode;
+		ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000);
+		await fire(pi, "session_start", ctx);
+		assert.deepEqual(await fireInput(pi, { text: "one shot", source: "interactive" }, ctx), { action: "continue" });
+		assert.equal(state.compactCalls, 0, `${mode} must let pi submit its own prompt`);
+	}
+	assert.equal(pi.sent.length, 0);
+});
+
+test("still delivers the prompt when compaction fails", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx } = makeCtx({ tokens: 200_000, compactError: new Error("Nothing to compact (session too small)") });
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000);
+	await fire(pi, "session_start", ctx);
+
+	assert.deepEqual(await fireInput(pi, { text: "carry on", source: "interactive" }, ctx), { action: "handled" });
+	assert.equal(pi.sent.length, 1, "a failed compaction must not swallow the prompt");
+	assert.equal(pi.sent[0].content, "carry on");
+});
+
+test("the re-submitted prompt keeps its images", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx } = makeCtx({ tokens: 200_000 });
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000);
+	await fire(pi, "session_start", ctx);
+
+	const image = { type: "image", data: "AAAA", mimeType: "image/png" };
+	await fireInput(pi, { text: "what is this?", images: [image], source: "interactive" }, ctx);
+	assert.deepEqual(pi.sent[0].content, [{ type: "text", text: "what is this?" }, image]);
 });
 
 test("does not pre-compact Fusion Standard on idle resume, but explicit force still works", async () => {
@@ -131,6 +181,7 @@ test("does not pre-compact Fusion Standard on idle resume, but explicit force st
 	const result = await fireInput(pi, { text: "continue", source: "interactive" }, ctx);
 	assert.deepEqual(result, { action: "continue" });
 	assert.equal(state.compactCalls, 0);
+	assert.equal(pi.sent.length, 0, "an untouched prompt is pi's to submit");
 	await pi.commands.get("smart-compaction").handler("force", ctx);
 	assert.equal(state.compactCalls, 1);
 });
