@@ -40,12 +40,15 @@ import {
 	evaluateGate,
 	formatIdle,
 	formatTokens,
+	hasNothingToCompact,
 	resolveCacheTtl,
 	resolveFloor,
+	type Compactability,
 	type FloorResolution,
 	type TtlResolution,
 	type TtlSource,
 } from "./decision.js";
+import { assessCompactability } from "./pi-state.js";
 
 const ENTRY_TYPE = "smart-compaction";
 const STATUS_KEY = "smart-compaction";
@@ -148,6 +151,17 @@ function ttlSourceLabel(ttl: TtlResolution, ctx: ExtensionContext): string {
 
 function isFusionStandard(ctx: ExtensionContext): boolean {
 	return ctx.model?.provider === "copilot-fusion" && ctx.model.id === "standard";
+}
+
+/** Why pi would refuse, in the words a user needs to act on it. */
+function refusalReason(compactability: Compactability): string {
+	if (compactability.alreadyCompacted) {
+		return "the session already ends at a compaction";
+	}
+	const kept = formatTokens(compactability.keepRecentTokens);
+	const tokens = compactability.compactableTokens;
+	const measured = tokens === null ? "The transcript cannot be measured" : `The transcript is ${formatTokens(tokens)} tokens`;
+	return `${measured}, inside the ${kept} pi always keeps (compaction.keepRecentTokens)`;
 }
 
 function armedStatus(ctx: ExtensionContext, config: SmartCompactionConfig): string {
@@ -280,14 +294,26 @@ export default function (pi: ExtensionAPI) {
 		}
 		const ttlMs = idleThreshold(ctx, config).ms;
 		const idleMs = lastActivityAt === null ? null : Date.now() - lastActivityAt;
-		const decision = evaluateGate({
+		const gate = {
 			enabled: config.enabled,
 			contextTokens: ctx.getContextUsage()?.tokens,
 			idleMs,
 			ttlMs,
 			floorTokens: floorFor(ctx, config).tokens,
-		});
+		};
+		if (!evaluateGate(gate).compact) {
+			return { action: "continue" };
+		}
+		// The cheap checks passed, so the summary is worth its cost — but pi refuses
+		// the attempt outright when every message still fits in the recent tail it
+		// always keeps, and shows that refusal as a red error the `onError` handler
+		// below cannot suppress. Project the branch before asking.
+		const decision = evaluateGate({ ...gate, compactability: assessCompactability(ctx) });
 		if (!decision.compact) {
+			if (decision.reason === "nothing-to-compact" || decision.reason === "already-compacted") {
+				// Keep the armed line: the gate stays armed, it just has nothing to do yet.
+				setStatus(ctx, config, `${armedStatus(ctx, config)} · nothing to compact yet`);
+			}
 			return { action: "continue" };
 		}
 		await compactNow(pi, ctx, config, idleMs ?? 0);
@@ -311,17 +337,30 @@ export default function (pi: ExtensionAPI) {
 			const config = loadConfig();
 			if (args.trim().toLowerCase() === "force") {
 				const idleMs = lastActivityAt === null ? 0 : Date.now() - lastActivityAt;
+				// An explicit force still cannot make pi summarize an empty region; say so
+				// instead of handing the user the same red "Nothing to compact" error.
+				const compactability = assessCompactability(ctx);
+				if (hasNothingToCompact(compactability)) {
+					if (ctx.hasUI) ctx.ui.notify(`Nothing to compact yet: ${refusalReason(compactability)}.`, "warning");
+					return;
+				}
 				await compactNow(pi, ctx, config, idleMs);
 				return;
 			}
 			const ttl = idleThreshold(ctx, config);
 			const usage = ctx.getContextUsage();
+			const compactability = assessCompactability(ctx);
 			const idleMs = lastActivityAt === null ? null : Date.now() - lastActivityAt;
+			const compactable =
+				compactability.compactableTokens === null
+					? "unknown"
+					: `${formatTokens(compactability.compactableTokens)} of ${formatTokens(compactability.keepRecentTokens)} pi keeps`;
 			const lines = [
 				`pi-smart-compaction: ${config.enabled ? "enabled" : "disabled"}`,
 				`model: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown"}`,
 				`floor: ${floorLabel(floorFor(ctx, config))} tokens · idle threshold: ${formatIdle(ttl.ms)} (${ttlSourceLabel(ttl, ctx)})`,
 				`context: ${usage?.tokens !== undefined && usage?.tokens !== null ? `${formatTokens(usage.tokens)} tokens` : "unknown"}`,
+				`compactable: ${compactable}`,
 				`idle: ${idleMs === null ? "unknown" : formatIdle(idleMs)}`,
 				`config: ${configPath()} · /smart-compaction force to compact now`,
 			];

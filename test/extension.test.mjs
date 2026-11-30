@@ -1,6 +1,9 @@
-import { test } from "node:test";
+import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import smartCompaction from "../index.ts";
+import { piHost, resetPiHost } from "./stubs/pi-coding-agent.ts";
+
+beforeEach(() => resetPiHost());
 
 /** Minimal fake of the ExtensionAPI surface this extension uses. */
 function makeFakePi() {
@@ -48,8 +51,10 @@ function makeCtx({
 	const ctx = {
 		mode: "tui",
 		hasUI: true,
+		cwd: "/tmp/smart-compaction-test",
+		isProjectTrusted: () => false,
 		isIdle: () => idle,
-		model: { provider, id, promptCache },
+		model: { provider, id, promptCache, contextWindow },
 		getContextUsage: () => ({ tokens, contextWindow, percent: null }),
 		sessionManager: { getBranch: () => [] },
 		ui: {
@@ -81,24 +86,30 @@ async function fireInput(pi, event, ctx) {
 	return result;
 }
 
+/**
+ * Enough assistant text to give pi something to summarize: 120k characters is
+ * ~30k estimated tokens, above the 20k tail pi keeps by default.
+ */
+const COMPACTABLE_TEXT = "x".repeat(120_000);
+
 /** An assistant entry timestamped `ageMs` ago, so bootstrap computes a real idle gap. */
-function oldAssistantBranch(ageMs) {
+function oldAssistantBranch(ageMs, text = COMPACTABLE_TEXT) {
 	return [
 		{
 			type: "message",
 			timestamp: new Date(Date.now() - ageMs).toISOString(),
-			message: { role: "assistant" },
+			message: { role: "assistant", content: text ? [{ type: "text", text }] : [] },
 		},
 	];
 }
 
 /** A branch whose last assistant turn records which provider served it. */
-function servedBy(ageMs, provider) {
+function servedBy(ageMs, provider, text = COMPACTABLE_TEXT) {
 	return [
 		{
 			type: "message",
 			timestamp: new Date(Date.now() - ageMs).toISOString(),
-			message: { role: "assistant", provider },
+			message: { role: "assistant", provider, content: text ? [{ type: "text", text }] : [] },
 		},
 	];
 }
@@ -425,4 +436,113 @@ test("a model with no declared window falls back to the flat token floor", async
 
 	await fireInput(pi, { text: "resume", source: "interactive" }, ctx);
 	assert.equal(state.compactCalls, 0, "45k is below the 60k fallback floor");
+});
+
+/**
+ * The failure this plugin used to cause: a large *total* context (system prompt
+ * plus tool schemas, ~72k tokens in a tool-heavy session) clears any floor,
+ * while every message still fits in `compaction.keepRecentTokens`. Pi then
+ * throws "Nothing to compact (session too small)" before any extension hook
+ * runs, and the TUI paints it as a red error that `onError` cannot suppress.
+ */
+test("does not hand pi a session that still fits in the tail it keeps", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	// ~10k message tokens against pi's default 20k kept tail.
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000, "x".repeat(40_000));
+	await fire(pi, "session_start", ctx);
+
+	const result = await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.deepEqual(result, { action: "continue" }, "an untouched prompt is pi's to submit");
+	assert.equal(state.compactCalls, 0, "pi would have refused the compaction");
+	assert.match(state.status, /nothing to compact/);
+	assert.equal(pi.sent.length, 0);
+});
+
+test("a compaction.keepRecentTokens setting moves the threshold", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	const branch = oldAssistantBranch(3600_000); // ~30k message tokens
+
+	// Pi set to keep 50k: the whole session is the kept tail, nothing to summarize.
+	piHost.keepRecentTokens = 50_000;
+	ctx.sessionManager.getBranch = () => branch;
+	await fire(pi, "session_start", ctx);
+	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.equal(state.compactCalls, 0);
+
+	// Pi keeping 10k leaves 20k to summarize, so the same branch compacts.
+	piHost.keepRecentTokens = 10_000;
+	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.equal(state.compactCalls, 1);
+});
+
+test("a settings file pi cannot read falls back to its documented kept tail", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	piHost.settingsThrows = true;
+	// 5% of a 200k window is 10k, so the documented 20k floor is what applies.
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000, "x".repeat(60_000));
+	await fire(pi, "session_start", ctx);
+
+	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.equal(state.compactCalls, 0, "~15k message tokens are inside the 20k default");
+});
+
+test("does not compact a session whose newest entry is already a compaction", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	ctx.sessionManager.getBranch = () => [
+		...oldAssistantBranch(3600_000),
+		{ type: "compaction", timestamp: new Date().toISOString(), summary: "## Goal\ncarry on" },
+	];
+	await fire(pi, "session_start", ctx);
+
+	const result = await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.deepEqual(result, { action: "continue" });
+	assert.equal(state.compactCalls, 0, "pi would answer \"Already compacted\"");
+	assert.match(state.status, /nothing to compact/);
+});
+
+test("fires blind when the host cannot project the branch", async () => {
+	// A host that cannot project the branch must not block a resume it cannot judge.
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	piHost.project = () => {
+		throw new Error("no projection");
+	};
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000);
+	await fire(pi, "session_start", ctx);
+
+	await fireInput(pi, { text: "carry on", source: "interactive" }, ctx);
+	assert.equal(state.compactCalls, 1);
+});
+
+test("/smart-compaction force explains an empty session instead of erroring", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000, "x".repeat(4_000));
+	await fire(pi, "session_start", ctx);
+
+	await pi.commands.get("smart-compaction").handler("force", ctx);
+	assert.equal(state.compactCalls, 0, "pi cannot summarize a session that fits its tail");
+	assert.match(state.notifications.at(-1), /Nothing to compact yet/);
+	assert.match(state.notifications.at(-1), /compaction\.keepRecentTokens/);
+});
+
+test("the status command shows what pi could summarize", async () => {
+	const pi = makeFakePi();
+	smartCompaction(pi);
+	const { ctx, state } = makeCtx({ tokens: 200_000, contextWindow: 200_000 });
+	ctx.sessionManager.getBranch = () => oldAssistantBranch(3600_000); // ~30k
+	await fire(pi, "session_start", ctx);
+
+	await pi.commands.get("smart-compaction").handler("", ctx);
+	assert.match(state.notifications.at(-1), /compactable: 30k of 20k pi keeps/);
 });

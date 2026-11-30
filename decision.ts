@@ -23,6 +23,30 @@ export const DEFAULT_CONTEXT_FLOOR_TOKENS = 60_000;
 export const DEFAULT_TTL_MS = 5 * 60 * 1000;
 
 /**
+ * `compaction.keepRecentTokens` default: the recent tail pi never summarizes, in
+ * tokens. Below this a `ctx.compact()` call has nothing to work on.
+ */
+export const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
+
+/** Share of the context window added to that tail while the setting is unset. */
+export const KEEP_RECENT_WINDOW_PERCENT = 5;
+
+/**
+ * The tail pi keeps for a model whose window is `contextWindow`, when the
+ * `compaction.keepRecentTokens` setting is unset: the larger of 20k and 5% of
+ * the window (so 20000 up to 400k, 50000 on a 1M window).
+ *
+ * It is the fallback for `resolveKeepRecentTokens` in `pi-state.ts`, which asks
+ * pi's own settings manager first; this copy only has to describe the documented
+ * default for a host where that call is unavailable.
+ */
+export function defaultKeepRecentTokens(contextWindow?: number | null): number {
+	const window = positiveTokens(contextWindow);
+	if (window === undefined) return DEFAULT_KEEP_RECENT_TOKENS;
+	return Math.max(DEFAULT_KEEP_RECENT_TOKENS, Math.floor((window * KEEP_RECENT_WINDOW_PERCENT) / 100));
+}
+
+/**
  * Idle thresholds for providers whose server-side prompt cache outlives the
  * 5-minute fallback. Keyed by provider id, in milliseconds.
  *
@@ -96,11 +120,48 @@ export type GateReason =
 	| "no-context"
 	| "below-floor"
 	| "not-idle-enough"
+	| "already-compacted"
+	| "nothing-to-compact"
 	| "compact";
 
 export interface GateDecision {
 	compact: boolean;
 	reason: GateReason;
+}
+
+/**
+ * What pi would have to summarize on this branch, when known.
+ *
+ * Pi refuses to compact before any extension hook runs when the branch's newest
+ * entry already is a compaction, or when every remaining message fits in the
+ * recent tail it always keeps (`compaction.keepRecentTokens`). Its refusal
+ * surfaces as a red `Compaction failed: Nothing to compact (session too small)`
+ * line that no `onError` handler can suppress, so the gate asks first.
+ */
+export interface Compactability {
+	/** The branch's newest entry is a compaction: pi answers "Already compacted". */
+	alreadyCompacted: boolean;
+	/**
+	 * Estimated tokens of the messages a compaction would summarize — the context
+	 * without the system prompt and tools pi always sends. Null when unknown.
+	 */
+	compactableTokens: number | null;
+	/** Pi's `compaction.keepRecentTokens` for the active model. */
+	keepRecentTokens: number;
+}
+
+/**
+ * Whether pi has nothing left to summarize on this branch: its newest entry is
+ * already a compaction, or every message fits in the tail it always keeps.
+ *
+ * `/smart-compaction force` asks this before calling `ctx.compact()` so an
+ * explicit command explains itself instead of surfacing pi's own error.
+ */
+export function hasNothingToCompact(compactability: Compactability | undefined): boolean {
+	if (!compactability) return false;
+	if (compactability.alreadyCompacted) return true;
+	const tokens = compactability.compactableTokens;
+	return tokens !== null && tokens < compactability.keepRecentTokens;
 }
 
 export interface GateInput {
@@ -113,6 +174,12 @@ export interface GateInput {
 	ttlMs: number;
 	/** Minimum context size worth compacting. */
 	floorTokens: number;
+	/**
+	 * What pi would summarize, or undefined when it could not be determined. The
+	 * caller fills this only after the cheap checks above pass: projecting the
+	 * branch costs more than reading the token estimate.
+	 */
+	compactability?: Compactability | undefined;
 }
 
 export interface FloorInput {
@@ -175,6 +242,21 @@ export function evaluateGate(input: GateInput): GateDecision {
 		// Cache is probably still warm: a compaction summary would cost more than
 		// the cache-read it replaces.
 		return { compact: false, reason: "not-idle-enough" };
+	}
+	const compactability = input.compactability;
+	if (compactability?.alreadyCompacted) {
+		// pi would answer "Already compacted" and paint an error, so do not ask.
+		return { compact: false, reason: "already-compacted" };
+	}
+	if (
+		compactability &&
+		compactability.compactableTokens !== null &&
+		compactability.compactableTokens < compactability.keepRecentTokens
+	) {
+		// Every message fits in the recent tail pi always keeps, leaving nothing to
+		// summarize: pi throws "Nothing to compact (session too small)" before any
+		// extension hook runs, and the TUI shows that as a red error line.
+		return { compact: false, reason: "nothing-to-compact" };
 	}
 	return { compact: true, reason: "compact" };
 }

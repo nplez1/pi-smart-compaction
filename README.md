@@ -58,6 +58,7 @@ On every user input, while the session is idle, the extension compacts first if
 | Input is a real user prompt while idle | — | not streaming, not extension-injected |
 | Projected context | `≥ 60,000` tokens | `contextFloorTokens`, or `contextFloorPercent` of the window |
 | Time since the last request | `≥` cache lifetime | see [idle threshold](#the-idle-threshold) |
+| Something for the summary to replace | more message tokens than pi keeps | `compaction.keepRecentTokens`, see [below](#what-pi-would-summarize) |
 
 Compaction itself is pi's own default path — the extension does not override the
 summarizer, keep-window, or summary format. The automatic input gate skips
@@ -100,6 +101,35 @@ both are present:
 
 The footer and `/smart-compaction` print which one is in force:
 `≥157k (15% of 1.0M)` for a relative floor, `≥60k` for the flat default.
+
+### What pi would summarize
+
+The floor is measured on the *whole* prompt — system prompt and tool schemas
+included, which is a large fixed prefix in a tool-heavy session (72k tokens in
+this config). That is the right quantity for the cost question, but it is not
+what a compaction works on: pi always keeps the recent tail
+`compaction.keepRecentTokens` (20k, or 5% of the window on a 1M model) and
+summarizes only what sits before it.
+
+So a session can clear the floor while there is nothing to summarize — a 200k
+window model at a 15% floor clears 30k on its system prompt alone. Pi refuses
+that compaction **before any extension hook runs**, with
+`Nothing to compact (session too small)`, and the interactive UI paints the
+refusal as a red error line that no `onError` handler can suppress. Asking
+anyway would therefore spray errors on every resume of a short session.
+
+The gate now asks first: it projects the branch with pi's own
+`buildSessionProjection`/`estimateTokens`, counts the message tokens a
+compaction could shorten, and reads `keepRecentTokens` from pi's settings
+manager — so project settings and per-model `compaction.modelOverrides` are
+already resolved. It declines when those tokens fit inside the kept tail, or when
+the branch's newest entry already is a compaction (pi's `Already compacted`),
+and the footer says `nothing to compact yet` instead. A host that cannot answer
+either question falls back to asking pi blind, as before.
+
+The kept tail also moves with the model: 20k below a 400k window, 5% of the
+window above it. `/smart-compaction` shows it as
+`compactable: 31k of 20k pi keeps`.
 
 ### The idle threshold
 
@@ -232,8 +262,11 @@ The file is read fresh on each decision, so edits apply without `/reload`.
 ## Command
 
 `/smart-compaction` prints the current status (including which model and which
-threshold source the gate is using); `/smart-compaction force` compacts
-immediately regardless of the gate.
+threshold source the gate is using, and how much of the context pi could
+summarize); `/smart-compaction force` compacts immediately regardless of the
+gate. Force still cannot make pi summarize a session that fits in the tail it
+keeps: it says `Nothing to compact yet: … compaction.keepRecentTokens …` as a
+warning instead of triggering the red error.
 
 ## Install
 
@@ -250,8 +283,11 @@ pi install /path/to/pi-smart-compaction
 npm test
 ```
 
-The pure gate (`decision.ts`) and the registered-handler wiring
-(`test/extension.test.mjs`) are both covered; no model calls are made.
+The pure gate (`decision.ts`), the pi bridge (`pi-state.ts`) and the
+registered-handler wiring (`test/extension.test.mjs`) are all covered; no model
+calls are made. `test/stubs/` stands in for the two host packages the extension
+imports from, and `piHost` in the `pi-coding-agent` stub is the knob for
+`compaction.keepRecentTokens` and for a branch that cannot be projected.
 
 ## Limitations
 
@@ -267,4 +303,6 @@ The pure gate (`decision.ts`) and the registered-handler wiring
   model that declares no `promptCache` on an unfamiliar provider falls back to
   pi's 5-minute assumption.
 - Compaction is triggered through `ctx.compact()`, so it uses pi's global
-  compaction settings (`keepRecentTokens`, `reserveTokens`) unchanged.
+  compaction settings (`keepRecentTokens`, `reserveTokens`) unchanged. The gate
+  reads `keepRecentTokens` only to know whether pi would have anything to
+  summarize; it never changes it.

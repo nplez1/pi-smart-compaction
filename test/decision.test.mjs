@@ -2,13 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
 	DEFAULT_CONTEXT_FLOOR_TOKENS,
+	DEFAULT_KEEP_RECENT_TOKENS,
 	DEFAULT_TTL_MS,
 	MODEL_TTL_MS,
 	PROVIDER_TTL_MS,
 	ROUTED_TTL_CAP_MS,
+	defaultKeepRecentTokens,
 	evaluateGate,
 	formatIdle,
 	formatTokens,
+	hasNothingToCompact,
 	resolveCacheTtl,
 	resolveFloor,
 } from "../decision.ts";
@@ -281,4 +284,57 @@ test("formatters", () => {
 	assert.equal(formatTokens(950), "950");
 	assert.equal(formatTokens(312_400), "312k");
 	assert.equal(formatTokens(1_200_000), "1.2M");
+});
+
+// `compaction.keepRecentTokens` in pi: what a compaction cannot reach. When every
+// message fits in it, pi throws "Nothing to compact (session too small)" before
+// any extension hook runs, so the gate must not ask.
+const compactability = (overrides = {}) => ({
+	alreadyCompacted: false,
+	compactableTokens: 40_000,
+	keepRecentTokens: 20_000,
+	...overrides,
+});
+
+test("skips a session whose messages all fit in the tail pi keeps", () => {
+	const d = evaluateGate({ ...base, compactability: compactability({ compactableTokens: 19_999 }) });
+	assert.deepEqual(d, { compact: false, reason: "nothing-to-compact" });
+});
+
+test("compacts once the messages reach past the kept tail", () => {
+	const d = evaluateGate({ ...base, compactability: compactability({ compactableTokens: 20_000 }) });
+	assert.deepEqual(d, { compact: true, reason: "compact" });
+});
+
+test("skips a session whose newest entry is already a compaction", () => {
+	const d = evaluateGate({ ...base, compactability: compactability({ alreadyCompacted: true }) });
+	assert.deepEqual(d, { compact: false, reason: "already-compacted" });
+});
+
+test("an unknown compactable size leaves the attempt alone", () => {
+	const d = evaluateGate({ ...base, compactability: compactability({ compactableTokens: null }) });
+	assert.deepEqual(d, { compact: true, reason: "compact" });
+});
+
+test("the cheap reasons win over the compactability check", () => {
+	// A warm cache is the reason worth reporting even when nothing is compactable:
+	// the gate stops before projecting the branch, so it never asked pi.
+	const d = evaluateGate({ ...base, idleMs: 1000, compactability: compactability({ compactableTokens: 0 }) });
+	assert.equal(d.reason, "not-idle-enough");
+});
+
+test("defaultKeepRecentTokens follows pi's documented window share", () => {
+	assert.equal(defaultKeepRecentTokens(undefined), DEFAULT_KEEP_RECENT_TOKENS);
+	assert.equal(defaultKeepRecentTokens(0), DEFAULT_KEEP_RECENT_TOKENS);
+	assert.equal(defaultKeepRecentTokens(200_000), 20_000);
+	assert.equal(defaultKeepRecentTokens(1_048_576), 52_428);
+});
+
+test("hasNothingToCompact answers for an explicit force", () => {
+	assert.equal(hasNothingToCompact(compactability({ compactableTokens: 0 })), true);
+	assert.equal(hasNothingToCompact(compactability({ alreadyCompacted: true })), true);
+	assert.equal(hasNothingToCompact(compactability()), false);
+	// An unmeasurable branch is not a reason to refuse an explicit command.
+	assert.equal(hasNothingToCompact(undefined), false);
+	assert.equal(hasNothingToCompact(compactability({ compactableTokens: null })), false);
 });
